@@ -43,6 +43,7 @@ class GaussianDiffusion(nn.Module):
         x_length: float = 2.0 * math.pi,
         image_size_x: Optional[int] = None,
         image_size_y: Optional[int] = None,
+        use_spectral_variance: bool = False,
     ):
 
         assert std_ratio > 0.0 and isinstance(std_ratio, float)
@@ -77,6 +78,9 @@ class GaussianDiffusion(nn.Module):
         self.x_length = x_length
         self.noise_type: Literal["white", "zero"] = noise_type
         self.noise_amplitude_squared = noise_amplitude_squared
+
+        self.use_spectral_variance = use_spectral_variance
+        logger.info(f"{self.use_spectral_variance=}")
 
         self._set_params()
 
@@ -313,6 +317,17 @@ class GaussianDiffusion(nn.Module):
         assert selected.shape == (n_batches, self.image_size)
         return selected.requires_grad_(False)
 
+    def _extract_variance_spectrum(self, t: Tensor) -> Tensor:
+        # Sigma_tilde(k) = B_hat(k)^2: (B, L) for 1d or (B, Ny, Nx) for 2d
+        if self.spatial_dimension == "1d":
+            spectrum = self._extract_spectral_params_1d(self.B_hat_1d_t, t) ** 2
+        elif self.spatial_dimension == "2d":
+            spectrum = self._extract_spectral_params_2d(self.B_hat_t, t) ** 2
+        else:
+            raise NotImplementedError()
+        assert torch.all(spectrum > 0.0)
+        return spectrum
+
     def _2d_view(self, x: Tensor) -> Tensor:
         B, C, F, L = x.shape
         return x.view(B, C, F, self.image_size_y, self.image_size_x)
@@ -406,6 +421,9 @@ class GaussianDiffusion(nn.Module):
     def _estimate_score(self, x_t: Tensor, t: Tensor) -> Tensor:
 
         vars = self._extract_params(self.var_t, t)
+        variance_spectrum = (
+            self._extract_variance_spectrum(t) if self.use_spectral_variance else None
+        )
 
         score = self.noise_estimate_fn(
             x=x_t,
@@ -414,6 +432,7 @@ class GaussianDiffusion(nn.Module):
             retain_graph=False,
             vars=vars,
             return_score=True,
+            variance_spectrum=variance_spectrum,
         ).detach()
 
         return score

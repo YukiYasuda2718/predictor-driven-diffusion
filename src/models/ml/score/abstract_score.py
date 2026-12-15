@@ -4,6 +4,10 @@ from logging import getLogger
 import torch
 from torch import Tensor
 
+from src.math_helper.spectral_variance import (
+    multiply_in_fourier_space,
+    spectral_weighted_squares,
+)
 from src.models.ml.networks.sliding_window_wrapper import SlidingWindowWrapper
 
 logger = getLogger(__name__)
@@ -96,13 +100,24 @@ class ScoreFramework(torch.nn.Module, metaclass=abc.ABCMeta):
         x_dimensionalized: Tensor,
         diffusion_time: Tensor,
         diffusion_std: Tensor,
+        variance_spectrum: Tensor | None = None,
     ) -> Tensor:
 
         residual = self._residual(x_dimensionalized, diffusion_time)
-        fac = self.fac / (diffusion_std * self.ratio)
 
-        # batch dim remains (summation over channels, times, and spaces)
-        return 0.5 * torch.sum((residual * fac) ** 2, dim=(1, 2, 3))
+        if variance_spectrum is None:
+            fac = self.fac / (diffusion_std * self.ratio)
+
+            # batch dim remains (summation over channels, times, and spaces)
+            return 0.5 * torch.sum((residual * fac) ** 2, dim=(1, 2, 3))
+
+        weighted = spectral_weighted_squares(
+            residual * self.fac / self.ratio, variance_spectrum
+        )
+        # batch dim remains (summation over channels, times, and Fourier modes)
+        exponent = 0.5 * torch.sum(weighted, dim=tuple(range(1, weighted.ndim)))
+        assert exponent.shape == (residual.shape[0],)
+        return exponent
 
     def forward(
         self,
@@ -112,8 +127,11 @@ class ScoreFramework(torch.nn.Module, metaclass=abc.ABCMeta):
         create_graph: bool = True,
         retain_graph: bool = True,
         return_score: bool = False,
+        variance_spectrum: Tensor | None = None,
         **kwargs,
     ) -> Tensor:
+        # variance_spectrum: Sigma_tilde(k), (B, L) for 1d or (B, Ny, Nx) for 2d.
+        # If given, it replaces the scalar vars as the per-step noise covariance.
 
         n_batches, n_channels, n_times, n_spaces = x.shape
         assert n_channels == self.n_channels
@@ -121,6 +139,10 @@ class ScoreFramework(torch.nn.Module, metaclass=abc.ABCMeta):
         assert time.shape == (n_batches,)
         assert vars.shape == (n_batches,)
         assert torch.all(vars > 0.0)
+        if variance_spectrum is not None:
+            assert variance_spectrum.shape[0] == n_batches
+            assert torch.all(variance_spectrum > 0.0)
+            variance_spectrum = variance_spectrum.detach()
 
         x_dimensionless = x.detach().clone().requires_grad_(True)
         x_dimensionalized = self._dimensionalize(x_dimensionless)
@@ -135,6 +157,7 @@ class ScoreFramework(torch.nn.Module, metaclass=abc.ABCMeta):
             x_dimensionalized=x_dimensionalized,
             diffusion_std=diffusion_std,
             diffusion_time=diffusion_time,
+            variance_spectrum=variance_spectrum,
         )
 
         # score, d [-ln P] / dx = dS / dx (S is an action functional)
@@ -148,8 +171,11 @@ class ScoreFramework(torch.nn.Module, metaclass=abc.ABCMeta):
 
         if return_score:
             return -dS_dx
-        else:
+        elif variance_spectrum is None:
             return diffusion_std * dS_dx  # estimated noise
+        else:
+            # estimated noise, Sigma^{1/2} dS/dx
+            return multiply_in_fourier_space(dS_dx, variance_spectrum.sqrt())
 
     def calc_velocity(
         self, x_dimensionless: Tensor, return_dimensionless: bool = True

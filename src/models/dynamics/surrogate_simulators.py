@@ -12,6 +12,7 @@ from src.configs.kolmogorov_flow_config import KolmogorovFlowUnetConfig
 from src.configs.lorenz96_config import Lorenz96UnetConfig
 from src.datasets.dataset_kolmogorov_flow import DatasetKolmogorovFlow
 from src.datasets.dataset_lorenz96 import DatasetLorenz96
+from src.math_helper.spectral_variance import multiply_in_fourier_space
 from src.models.ml.diffusion.gaussian_diffusion import GaussianDiffusion
 from src.models.ml.networks.sliding_window_wrapper import SlidingWindowWrapper
 from src.models.ml.score.abstract_score import ScoreFramework
@@ -73,15 +74,32 @@ def run_simulation(
 
     _ = score.closure.eval()
 
+    noise = None
+    if diffusion.use_spectral_variance and not is_noise_off:
+        # Same draw as the white noise of _run_simulation, colored by Sigma_tilde(k);
+        # a constant spectrum equal to var_t gives sigma * sqrt(dt) * white.
+        n_channels, n_spaces = init_cond.shape[1], init_cond.shape[3]
+        white = torch.randn(
+            size=(n_batches, n_channels, n_steps, n_spaces),
+            dtype=score.dtype,
+            device=device,
+        )
+        spectrum = diffusion._extract_variance_spectrum(time)
+        scales = std_scales.to(device=device, dtype=score.dtype) * r
+        noise = multiply_in_fourier_space(white, spectrum.sqrt()) * (
+            scales[None, :, None, None] if scales.ndim > 0 else scales
+        )
+
     results = _run_simulation(
         x0=torch.from_numpy(init_cond).to(device=device, dtype=score.dtype),
         steps=n_steps,
         dt=dt,
-        sigma=(None if is_noise_off else sigma),
+        sigma=(None if is_noise_off or noise is not None else sigma),
         mean=torch.tensor(dataset.mean, device=device, dtype=score.dtype),
         std=torch.tensor(dataset.std, device=device, dtype=score.dtype),
         surrogate_model=score.closure,
         diffusion_times=time,
+        noise=noise,
     )
     ret = results.detach().clone().cpu().numpy()
 
@@ -113,7 +131,9 @@ def _run_simulation(
     surrogate_model: SlidingWindowWrapper,
     diffusion_times: Tensor,
     disable_tqdm: bool = False,
+    noise: Optional[Tensor] = None,
 ) -> Tensor:
+    # noise: dimensional per-step increments, (B, C, steps, L); exclusive with sigma
 
     assert isinstance(steps, int) and steps > 0
     assert isinstance(dt, float) and dt > 0.0
@@ -122,9 +142,12 @@ def _run_simulation(
     dtype, device = x0.dtype, x0.device
     assert n_frames == surrogate_model.window_size
     assert isinstance(diffusion_times, Tensor) and diffusion_times.shape == (n_batches,)
+    assert sigma is None or noise is None
 
-    noise = None
-    if sigma is not None:
+    if noise is not None:
+        assert noise.shape == (n_batches, n_channels, steps, n_spaces)
+        assert noise.dtype == dtype and noise.device == device
+    elif sigma is not None:
         noise = (
             torch.randn(
                 size=(n_batches, n_channels, steps, n_spaces),

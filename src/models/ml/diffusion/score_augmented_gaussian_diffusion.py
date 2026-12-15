@@ -59,6 +59,8 @@ class ScoreAugmentedGaussianDiffusion(GaussianDiffusion):
         return self.drift_loss_weight * drift_loss + self.score_loss_weight * score_loss
 
     def _estimate_score(self, x_t: Tensor, t: Tensor) -> Tensor:
+        assert not self.use_spectral_variance
+
         with torch.no_grad():
             est_noise = self.noise_estimate_fn.calc_noise(
                 x_dimensionless=x_t, diffusion_time=t
