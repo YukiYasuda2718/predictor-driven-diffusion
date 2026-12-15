@@ -1,5 +1,6 @@
 # Ignore all binary data
 data
+tmp/
 
 # for VS code
 .dotnet
